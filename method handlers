@@ -1,0 +1,22 @@
+final class MPAttendanceSummary_AlWedad_EventHandler
+{
+    [DataEventHandler(tableStr(MPAttendanceSummary), DataEventType::Inserting)]
+    public static void MPAttendanceSummary_onInserting(Common _sender, DataEventArgs _e)
+    {
+        MPAttendanceSummary summary = _sender as MPAttendanceSummary;
+
+        summary.scInitWorkerDetails();
+    }
+
+    [DataEventHandler(tableStr(MPAttendanceSummary), DataEventType::Updating)]
+    public static void MPAttendanceSummary_onUpdating(Common _sender, DataEventArgs _e)
+    {
+        MPAttendanceSummary summary = _sender as MPAttendanceSummary;
+
+        if (summary.Worker != summary.orig().Worker)
+        {
+            summary.scInitWorkerDetails();
+        }
+    }
+
+}
