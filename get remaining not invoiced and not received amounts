@@ -1,0 +1,166 @@
+[ExtensionOf(classStr(PurchaseOrderLineReportDP))]
+final class PurchaseOrderLineReportDP_SCMiahona_Extension
+{
+   
+    public void processReport()
+    {
+        PurchaseOrderLineReportTmp  reportTmp;
+        PurchLine                   purchLine;
+        Map                         lineValues = new Map(Types::String, Types::Container);
+        Map                         sarValues  = new Map(Types::String, Types::Container);
+        container                   values;
+        str                         lineKey;
+        TransDate                   exchDate;
+
+        next processReport();
+
+        reportTmp = this.getPurchaseOrderLineReportTmp();
+
+        // The temp table holds one row per PO line and financial dimension, so values are calculated once per line.
+        // Values are calculated outside the transaction so that a missing exchange rate is caught instead of aborting the report.
+        while select reportTmp
+        {
+            lineKey = strFmt('%1#%2', reportTmp.PurchId, reportTmp.LineNumber);
+
+            if (!lineValues.exists(lineKey))
+            {
+                purchLine = PurchLine::find(reportTmp.PurchId, reportTmp.LineNumber);
+                exchDate  = this.scExchDate(purchLine);
+
+                lineValues.insert(lineKey, this.scOpenAndReceivedNotInvoiced(purchLine, exchDate));
+
+                // The base class overwrites the temp CurrencyCode with SAR, so the PO line currency is the source currency.
+                sarValues.insert(lineKey, [this.scAmountInSAR(purchLine.LineAmount, purchLine.CurrencyCode, exchDate),
+                                           this.scAmountInSAR(purchLine.PurchPrice * this.scUnpostedInvoicePurchQty(purchLine), purchLine.CurrencyCode, exchDate)]);
+            }
+        }
+
+        ttsbegin;
+
+        while select forupdate reportTmp
+        {
+            lineKey = strFmt('%1#%2', reportTmp.PurchId, reportTmp.LineNumber);
+
+            [reportTmp.LineAmountSAR,
+             reportTmp.DeliverReminderAmountSAR] = sarValues.lookup(lineKey);
+
+            [reportTmp.SCOpenQty,
+             reportTmp.SCOpenAmountSAR,
+             reportTmp.SCOpenAmountCur,
+             reportTmp.SCRecNotInvQty,
+             reportTmp.SCRecNotInvAmountSAR,
+             reportTmp.SCRecNotInvAmountCur] = lineValues.lookup(lineKey);
+
+            reportTmp.update();
+        }
+
+        ttscommit;
+    }
+
+    private PurchQty scUnpostedInvoicePurchQty(PurchLine _purchLine)
+    {
+        VendPackingSlipTrans    vendPackingSlipTrans;
+        PurchQty                qty;
+
+        while select vendPackingSlipTrans
+            where vendPackingSlipTrans.OrigPurchid == _purchLine.PurchId
+               && vendPackingSlipTrans.PurchaseLineLineNumber == _purchLine.LineNumber
+        {
+            qty += vendPackingSlipTrans.unpostedInvoicePurchQty();
+        }
+
+        return qty;
+    }
+
+    private container scOpenAndReceivedNotInvoiced(PurchLine _purchLine, TransDate _exchDate)
+    {
+        const CurrencyCode  sarCurrency = 'SAR';
+        CurrencyCode        currencyCode = _purchLine.CurrencyCode;
+        PurchQty            receivedQty;
+        PurchQty            invoicedQty;
+        AmountCur           receivedAmountCur;
+        AmountCur           invoicedAmountCur;
+        PurchQty            openQty;
+        AmountCur           openAmountCur;
+        PurchQty            recNotInvQty;
+        AmountCur           recNotInvAmountCur;
+        boolean             isSar = currencyCode == sarCurrency;
+
+        if (!_purchLine.RecId)
+        {
+            return [0, 0, 0, 0, 0, 0];
+        }
+
+        receivedQty = this.scReceivedQty(_purchLine);
+        [invoicedQty, invoicedAmountCur] = this.scInvoicedQtyAmount(_purchLine);
+
+        // The product receipt journal only stores the accounting currency value, so the PO currency amount uses the line net unit price.
+        if (_purchLine.PurchQty)
+        {
+            receivedAmountCur = CurrencyExchange::round(receivedQty * _purchLine.LineAmount / _purchLine.PurchQty, currencyCode);
+        }
+
+        openQty            = _purchLine.PurchQty - receivedQty;
+        openAmountCur      = _purchLine.LineAmount - receivedAmountCur;
+        recNotInvQty       = receivedQty - invoicedQty;
+        recNotInvAmountCur = receivedAmountCur - invoicedAmountCur;
+
+        return [openQty,
+                this.scAmountInSAR(openAmountCur, currencyCode, _exchDate),
+                isSar ? 0 : openAmountCur,
+                recNotInvQty,
+                this.scAmountInSAR(recNotInvAmountCur, currencyCode, _exchDate),
+                isSar ? 0 : recNotInvAmountCur];
+    }
+
+    private TransDate scExchDate(PurchLine _purchLine)
+    {
+        AccountingDate accountingDate = PurchTable::find(_purchLine.PurchId).AccountingDate;
+
+        return accountingDate ? accountingDate : DateTimeUtil::getSystemDate(DateTimeUtil::getUserPreferredTimeZone());
+    }
+
+    private PurchQty scReceivedQty(PurchLine _purchLine)
+    {
+        VendPackingSlipTrans vendPackingSlipTrans;
+
+        select sum(Qty) from vendPackingSlipTrans
+            where vendPackingSlipTrans.InventTransId == _purchLine.InventTransId;
+
+        return vendPackingSlipTrans.Qty;
+    }
+
+    private container scInvoicedQtyAmount(PurchLine _purchLine)
+    {
+        VendInvoiceTrans vendInvoiceTrans;
+
+        select sum(Qty), sum(LineAmount) from vendInvoiceTrans
+            where vendInvoiceTrans.InventTransId == _purchLine.InventTransId;
+
+        return [vendInvoiceTrans.Qty, vendInvoiceTrans.LineAmount];
+    }
+
+    private AmountMST scAmountInSAR(AmountCur _amount, CurrencyCode _currencyCode, TransDate _exchDate)
+    {
+        CurrencyCode    companyCurrencyCode = Ledger::accountingCurrency(CompanyInfo::current());
+        AmountMST       amountSar;
+
+        if (!_amount || !_currencyCode || _currencyCode == companyCurrencyCode)
+        {
+            return _amount;
+        }
+
+        // A missing rate must not abort the report.
+        try
+        {
+            amountSar = CurrencyExchangeHelper::curAmount2CurAmount(_amount, _currencyCode, companyCurrencyCode, _exchDate);
+        }
+        catch
+        {
+            amountSar = 0;
+        }
+
+        return amountSar;
+    }
+
+}
