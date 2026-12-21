@@ -1,0 +1,35 @@
+private AmountMST amountInSAR(AmountCur _amount, CurrencyCode _currencyCode, TransDate _exchDate)
+{
+    CurrencyExchangeHelper  currencyExchangeHelper;
+    ExchangeRateTypeRecId   exchangeRateTypeRecId;
+    const CurrencyCode      sarCurrency = 'SAR';
+    AmountMST               amountSar;
+
+    if (!_amount || !_currencyCode || _currencyCode == sarCurrency)
+    {
+        return _amount;
+    }
+
+    try
+    {
+        // Exchange rate type from General ledger > Ledger setup > Ledger.
+        exchangeRateTypeRecId = Ledger::defaultExchangeRateType(CompanyInfo::current());
+
+        // A missing rate must not abort the report.
+        currencyExchangeHelper = CurrencyExchangeHelper::newExchangeDate(Ledger::current(), _exchDate);
+        currencyExchangeHelper.parmErrorType(AifErrorType::None);
+
+        if (exchangeRateTypeRecId)
+        {
+            currencyExchangeHelper.parmExchangeRateTypeRecId(exchangeRateTypeRecId);
+        }
+
+        amountSar = currencyExchangeHelper.calculateCurrencyToCurrency(_currencyCode, sarCurrency, _amount, true);
+    }
+    catch
+    {
+        amountSar = 0;
+    }
+
+    return amountSar;
+}
